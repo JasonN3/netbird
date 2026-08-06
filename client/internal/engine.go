@@ -1999,50 +1999,76 @@ func (e *Engine) receiveSignalEvents() error {
 
 func (e *Engine) parseNATExternalIPMappings() []string {
 	var mappedIPs []string
+	var failedMapping bool = false
 	var ignoredIFaces = make(map[string]interface{})
 	for _, iFace := range e.config.IFaceBlackList {
 		ignoredIFaces[iFace] = nil
 	}
 	for _, mapping := range e.config.NATExternalIPs {
 		var external, internal string
-		var externalIP, internalIP net.IP
+		var ipVersion uint8 = 0
+		var externalIP netip.Addr
+		var internalIPs []netip.Addr
 		var err error
 
 		split := strings.Split(mapping, "/")
 		if len(split) > 2 {
 			log.Warnf("ignoring invalid external mapping '%s', too many delimiters", mapping)
+			failedMapping = true
 			break
 		}
-		if len(split) > 1 {
-			internal = split[1]
-			internalIP = net.ParseIP(internal)
-			if internalIP == nil {
-				// not a properly formatted IP address, maybe it's interface name?
-				if _, present := ignoredIFaces[internal]; present {
-					log.Warnf("internal interface '%s' in blacklist, ignoring external mapping '%s'", internal, mapping)
-					break
-				}
-				internalIP, err = findIPFromInterfaceName(internal)
-				if err != nil {
-					log.Warnf("error finding interface IP for interface '%s', ignoring external mapping '%s': %v", internal, mapping, err)
-					break
-				}
-			}
-		}
 		external = split[0]
-		externalIP = net.ParseIP(external)
-		if externalIP == nil {
+		externalIP, err = netip.ParseAddr(external)
+		if err != nil {
 			log.Warnf("invalid external IP, %s, ignoring external IP mapping '%s'", external, mapping)
+			failedMapping = true
 			break
 		}
 		mappedIP := externalIP.String()
-		if internalIP != nil {
-			mappedIP = mappedIP + "/" + internalIP.String()
+
+		if len(split) > 1 {
+			if externalIP.Is4() {
+				ipVersion = 4
+			} else if externalIP.Is6() {
+				ipVersion = 6
+			}
+			if ipVersion == 0 {
+				log.Warnf("unable to identify IP version of '%s' in mapping '%s'", external, mapping)
+				failedMapping = true
+				break
+			}
+			internal = split[1]
+			internalIP, err := netip.ParseAddr(internal)
+			if err != nil {
+				// not a properly formatted IP address, maybe it's interface name?
+				if _, present := ignoredIFaces[internal]; present {
+					log.Warnf("internal interface '%s' in blacklist, ignoring external mapping '%s'", internal, mapping)
+					failedMapping = true
+					break
+				}
+				internalIPs, err = findIPFromInterfaceName(internal, ipVersion)
+				if err != nil {
+					log.Warnf("error finding interface IPv%u for interface '%s', ignoring external mapping '%s': %v", ipVersion, internal, mapping, err)
+					failedMapping = true
+					break
+				}
+			} else {
+				internalIPs = []netip.Addr{internalIP}
+			}
 		}
-		mappedIPs = append(mappedIPs, mappedIP)
-		log.Infof("parsed external IP mapping of '%s' as '%s'", mapping, mappedIP)
+		
+		if len(internalIPs) > 0 {
+			for _, intIP := range internalIPs {
+				mapentry := mappedIP + "/" + intIP.String()
+				mappedIPs = append(mappedIPs, mapentry)
+				log.Infof("parsed external IP mapping of '%s' as '%s'", mapping, mapentry)
+			}
+		} else {
+			mappedIPs = append(mappedIPs, mappedIP)
+			log.Infof("parsed external IP mapping of '%s' as '%s'", mapping, mappedIP)
+		}
 	}
-	if len(mappedIPs) != len(e.config.NATExternalIPs) {
+	if failedMapping {
 		log.Warnf("one or more external IP mappings failed to parse, ignoring all mappings")
 		return nil
 	}
@@ -2233,25 +2259,43 @@ func (e *Engine) SetPerformance(t Performance) error {
 	return nil
 }
 
-func findIPFromInterfaceName(ifaceName string) (net.IP, error) {
+func findIPFromInterfaceName(ifaceName string, ipVersion uint8) ([]net.IP, error) {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return nil, err
 	}
-	return findIPFromInterface(iface)
+	return findIPFromInterface(iface, ipVersion)
 }
 
-func findIPFromInterface(iface *net.Interface) (net.IP, error) {
+func findIPFromInterface(iface *net.Interface, ipVersion uint8) ([]net.IP, error) {
 	ifaceAddrs, err := iface.Addrs()
 	if err != nil {
 		return nil, err
 	}
+	
+	var ipAddrs []net.IP
 	for _, addr := range ifaceAddrs {
-		if ipv4Addr := addr.(*net.IPNet).IP.To4(); ipv4Addr != nil {
-			return ipv4Addr, nil
+		ipnet, ok := addr.(*net.IPNet)
+        if !ok {
+            continue
+        }
+		ip := ipnet.IP
+		switch ipVersion {
+			case 4:
+				if ipv4Addr := ip.To4(); ipv4Addr != nil {
+					ipAddrs = append(ipAddrs, ipv4Addr)
+				}
+			case 6:
+				if ip.To4() == nil {
+					ipAddrs = append(ipAddrs, ip)
+				}
 		}
 	}
-	return nil, fmt.Errorf("interface %s don't have an ipv4 address", iface.Name)
+	if len(ipAddrs) > 0 {
+		return ipAddrs, nil
+	} else {
+		return nil, fmt.Errorf("interface %s doesn't have an ipv%u address", iface.Name, ipVersion)
+	}
 }
 
 func (e *Engine) getRosenpassPubKey() []byte {
